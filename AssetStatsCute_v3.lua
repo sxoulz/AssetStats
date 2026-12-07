@@ -1,14 +1,33 @@
--- AssetStatsCute.lua (v5)
+-- AssetStatsCute.lua (v6)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
+--
+-- Mac bridge: while the `cac` page runs on the Mac, codes typed there are looked up here and sent back.
+-- Logs go to four places, so problems are easy to trace:
+--   1. the executor console / F9 console, prefixed [CAC]
+--   2. cac_bridge/log.txt in the executor workspace (BlueStacks: /sdcard/Delta/Workspace/cac_bridge/log.txt)
+--   3. the Mac (~/tools/cac-lookup/logs/bridge.log, the page's Logs section, `cac logs`)
+--   4. the "Copy logs" button in this panel
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
+
+local SCRIPT_VERSION = "v6"
+local BRIDGE_ENABLED = true
+-- Tried in order until one answers. 10.0.2.2 is the Mac as seen from BlueStacks; 127.0.0.1 is for a Mac executor.
+local BRIDGE_HOSTS = { "http://10.0.2.2:8737", "http://127.0.0.1:8737" }
+local BRIDGE_POLL_SECONDS = 1
+local COOLDOWN_RETRIES = 3
+local COOLDOWN_WAIT = 3
+local LOG_FOLDER = "cac_bridge"
+local LOG_FILE = LOG_FOLDER .. "/log.txt"
+local LOG_FILE_MAX_BYTES = 300000
 
 local DEFAULT_CODE = "F81208"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 720, 590
@@ -28,9 +47,75 @@ local function getUiParent()
 	return LocalPlayer:WaitForChild("PlayerGui")
 end
 
+-- Logging ---------------------------------------------------------------
+local logBuffer = {} -- last lines, for "Copy logs"
+local logOutbox = {} -- lines not yet sent to the Mac
+local fileLogging = type(writefile) == "function" and type(appendfile) == "function"
+
+if fileLogging then
+	fileLogging = pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(LOG_FOLDER) then
+			makefolder(LOG_FOLDER)
+		end
+		local exists = type(isfile) == "function" and isfile(LOG_FILE)
+		local tooBig = exists and type(readfile) == "function" and #readfile(LOG_FILE) > LOG_FILE_MAX_BYTES
+		if not exists or tooBig then writefile(LOG_FILE, "") end
+	end)
+end
+
+local function timestamp()
+	local ok, text = pcall(function() return DateTime.now():FormatLocalTime("HH:mm:ss", "en-us") end)
+	return ok and text or tostring(os.time())
+end
+
+local function writeLog(level, message)
+	message = tostring(message)
+	local line = timestamp() .. " " .. level .. " " .. message
+	table.insert(logBuffer, line)
+	if #logBuffer > 400 then table.remove(logBuffer, 1) end
+	table.insert(logOutbox, { level = level, msg = message })
+	if #logOutbox > 500 then table.remove(logOutbox, 1) end
+	if level == "INFO" then print("[CAC] " .. message) else warn("[CAC] " .. message) end
+	if fileLogging and not pcall(appendfile, LOG_FILE, line .. "\n") then fileLogging = false end
+end
+local function logInfo(message) writeLog("INFO", message) end
+local function logWarn(message) writeLog("WARN", message) end
+local function logError(message) writeLog("ERROR", message) end
+
+-- Wraps an event handler so an error is logged with its traceback.
+local function guarded(name, fn)
+	return function(...)
+		local ok, err = xpcall(fn, debug.traceback, ...)
+		if not ok then logError(name .. " crashed: " .. tostring(err)) end
+	end
+end
+
+local function executorName()
+	if type(identifyexecutor) == "function" then
+		local ok, name, version = pcall(identifyexecutor)
+		if ok and name then return tostring(name) .. (version and (" " .. tostring(version)) or "") end
+	end
+	return "unknown executor"
+end
+
+local httpRequest = (type(request) == "function" and request)
+	or (type(http_request) == "function" and http_request)
+	or (type(syn) == "table" and syn.request)
+	or (type(http) == "table" and http.request)
+	or nil
+
+logInfo(string.format("AssetStatsCute %s started: %s, place %s (version %s), http %s, clipboard %s, log file %s",
+	SCRIPT_VERSION, executorName(), tostring(game.PlaceId), tostring(game.PlaceVersion),
+	httpRequest and "yes" or "no", (setclipboard or toclipboard or writeclipboard) and "yes" or "no",
+	fileLogging and LOG_FILE or "off"))
+
 local parent = getUiParent()
+logInfo("Panel parent: " .. parent:GetFullName())
 local oldGui = parent:FindFirstChild("AssetStatsCute")
-if oldGui then oldGui:Destroy() end
+if oldGui then
+	logInfo("Replacing the panel from an earlier run")
+	oldGui:Destroy()
+end
 
 local c = {
 	bg = Color3.fromRGB(17, 15, 21),
@@ -94,6 +179,18 @@ make("TextLabel", {
 	TextColor3 = c.text,
 	TextSize = 17,
 	TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+local bridgeLabel = make("TextLabel", {
+	BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -84, 0, 0),
+	Size = UDim2.new(0, 140, 1, 0),
+	Font = Enum.Font.GothamMedium,
+	Text = BRIDGE_ENABLED and "● Mac: looking" or "● Mac: off",
+	TextColor3 = Color3.fromRGB(166, 157, 177),
+	TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, header)
 
 local function button(parentObject, label, width, accent)
@@ -249,6 +346,7 @@ local copyLinesButton = button(actions, "Copy one per line", 120, false)
 local copyStudioButton = button(actions, "Copy Studio script", 123, false)
 local copyLinksButton = button(actions, "Copy links", 84, false)
 local refreshButton = button(actions, "Refresh", 72, false)
+local copyLogsButton = button(actions, "Copy logs", 80, false)
 
 local rowsHolder = make("Frame", {
 	Name = "ItemRows",
@@ -360,6 +458,7 @@ local function getProductInfo(id)
 		return MarketplaceService[productInfoMethod](MarketplaceService, id, Enum.InfoType.Asset)
 	end)
 	activeInfoRequests -= 1
+	if not ok then logWarn("Item info for " .. tostring(id) .. " failed: " .. tostring(info)) end
 	local result = ok and type(info) == "table" and info or nil
 	if result then infoCache[id] = result end -- failures are not cached, so Refresh retries them
 	waiters = infoWaiters[id]
@@ -501,6 +600,7 @@ local function showAppearance(items)
 	footerText.Position = UDim2.fromOffset(color and 22 or 0, 0)
 	footerText.Size = UDim2.new(1, color and -22 or 0, 0, 0)
 	footerText.Text = text
+	return color
 end
 
 -- Accepts hex codes like F81208, #F81208 or 0xF81208, and negative decimal codes.
@@ -522,60 +622,98 @@ local function showEmpty(title, message)
 	swatch.Visible = false
 end
 
-local function lookup()
-	if busy then return end
-	if not ready then
-		setStatus(setupError or "Still connecting to the game's outfit lookup...", setupError and "error" or nil)
-		return
+local function resolveCreatorName(creatorId)
+	if usernameCache[creatorId] then return usernameCache[creatorId] end
+	local nameOk, username = pcall(function() return Players:GetNameFromUserIdAsync(creatorId) end)
+	if nameOk and username then
+		usernameCache[creatorId] = "@" .. username
+		return usernameCache[creatorId]
 	end
-	local codeValue, displayCode = parseCode(codeBox.Text)
+	logWarn("Couldn't get the creator name for user " .. tostring(creatorId) .. ": " .. tostring(username))
+	return nil
+end
+
+-- Looks up one code, shows it in the panel and returns a result table (also sent to the Mac bridge).
+local function runLookup(rawCode, fromBridge)
+	if not ready then
+		local message = setupError or "Still connecting to the game's outfit lookup..."
+		setStatus(message, setupError and "error" or nil)
+		return { ok = false, state = "not_ready", error = message }
+	end
+	local codeValue, displayCode = parseCode(rawCode)
 	if not codeValue then
 		setStatus("That code is not valid. Try a code like F81208.", "error")
-		return
+		logWarn("Invalid code typed: " .. string.format("%q", tostring(rawCode)))
+		return { ok = false, state = "invalid", error = "That code is not valid. CAC codes look like F81208." }
 	end
-	busy = true
+	local started = os.clock()
+	logInfo("Lookup " .. displayCode .. " (" .. tostring(codeValue) .. ") from the " .. (fromBridge and "Mac" or "panel"))
 	lastCode = displayCode
 	codeBox.Text = displayCode
 	searchGeneration += 1
 	local generation = searchGeneration
-	searchButton.Text = "Looking..."
 	setStatus("Searching " .. displayCode .. " with the game's outfit lookup...")
 	clearRows()
 	outfitIds = {}
 	resetPrices(0)
 	showEmpty("Looking up " .. displayCode, "")
 
-	local ok, outfit, responseStatus = pcall(function()
-		clientId = clientId or remote:InvokeServer({ Action = "GetClientId" })
-		return remote:InvokeServer({
-			Action = "GetFromOutfitCode",
-			OutfitCode = codeValue,
-			ClientId = clientId,
-		})
-	end)
-	busy = false
-	searchButton.Text = "Look up"
-	if generation ~= searchGeneration then return end
-
-	local function fail(message)
+	local function fail(state, message, detail)
 		setStatus(message, "error")
 		showEmpty("No outfit loaded", "Search a code to see its outfit items.")
+		logWarn("Lookup " .. displayCode .. " failed [" .. state .. "]: " .. message .. (detail and (" | " .. tostring(detail)) or ""))
+		return { ok = false, state = state, error = message, code = displayCode }
 	end
-	if not ok then return fail("Lookup failed. Try again in a moment.") end
-	if outfit == "OnCooldown" then return fail("The game is cooling down. Wait a few seconds, then try again.") end
+
+	local ok, outfit, responseStatus
+	for attempt = 1, COOLDOWN_RETRIES + 1 do
+		ok, outfit, responseStatus = pcall(function()
+			if not clientId then
+				clientId = remote:InvokeServer({ Action = "GetClientId" })
+				logInfo("Got client id from the game: " .. tostring(clientId ~= nil))
+			end
+			return remote:InvokeServer({
+				Action = "GetFromOutfitCode",
+				OutfitCode = codeValue,
+				ClientId = clientId,
+			})
+		end)
+		if not (ok and outfit == "OnCooldown") or attempt > COOLDOWN_RETRIES then break end
+		logInfo(string.format("Game cooldown on %s, retrying in %ds (%d/%d)", displayCode, COOLDOWN_WAIT, attempt, COOLDOWN_RETRIES))
+		setStatus(string.format("The game is cooling down. Retrying in %ds (%d/%d)...", COOLDOWN_WAIT, attempt, COOLDOWN_RETRIES))
+		task.wait(COOLDOWN_WAIT)
+		if generation ~= searchGeneration then break end
+	end
+	if generation ~= searchGeneration then return { ok = false, state = "cancelled", error = "The panel was closed." } end
+
+	if not ok then return fail("request_failed", "Lookup failed. Try again in a moment.", outfit) end
+	if outfit == "OnCooldown" then
+		return fail("cooldown", "The game is still cooling down. Wait a few seconds, then try again.")
+	end
 	if type(outfit) ~= "table" then
-		return fail(responseStatus == 200 and ("No outfit found for " .. displayCode .. ".") or "Search failed. Try again later.")
+		local detail = "response " .. tostring(outfit) .. " (" .. typeof(outfit) .. "), status " .. tostring(responseStatus)
+		if responseStatus == 200 then
+			return fail("not_found", "No outfit found for " .. displayCode .. ".", detail)
+		end
+		return fail("search_failed", "Search failed. Try again later.", detail)
 	end
-	if outfit.Hidden then return fail("This outfit was deleted by its creator.") end
-	if outfit.Banned then return fail("This outfit is unavailable.") end
-	if type(outfit.Items) ~= "table" then return fail("The game returned outfit details without item data.") end
+	if outfit.Hidden then return fail("hidden", "This outfit was deleted by its creator.") end
+	if outfit.Banned then return fail("banned", "This outfit is unavailable.") end
+	if type(outfit.Items) ~= "table" then
+		local keys = {}
+		for key in pairs(outfit) do table.insert(keys, tostring(key)) end
+		return fail("no_items", "The game returned outfit details without item data.", "keys: " .. table.concat(keys, ","))
+	end
 
 	local descOk, description = pcall(function()
 		return serialization:CreateHumanDescFromPropertyValues(outfit.Items)
 	end)
-	if not descOk or not description then return fail("Could not read the outfit item list.") end
+	if not descOk or not description then
+		return fail("parse_failed", "Could not read the outfit item list.", description)
+	end
 
 	local idsOk, ids = pcall(function() return catalog:GetEquippedAssetIds(description) end)
+	if not idsOk then logWarn("GetEquippedAssetIds failed: " .. tostring(ids)) end
 	local seen = {}
 	if idsOk and type(ids) == "table" then
 		for _, id in ipairs(ids) do
@@ -587,14 +725,15 @@ local function lookup()
 		end
 	end
 	local knownNames = {}
-	pcall(function()
+	local namesOk, namesError = pcall(function()
 		local _, details = catalog:GetOutfitItemNames(description)
 		for _, detail in ipairs(details or {}) do
 			if detail.AssetId then knownNames[tonumber(detail.AssetId)] = detail.Name end
 		end
 	end)
+	if not namesOk then logWarn("GetOutfitItemNames failed: " .. tostring(namesError)) end
 	description:Destroy()
-	if generation ~= searchGeneration then return end
+	if generation ~= searchGeneration then return { ok = false, state = "cancelled", error = "The panel was closed." } end
 	table.sort(outfitIds)
 
 	heading.Text = tostring(outfit.Name or "Community outfit")
@@ -606,26 +745,79 @@ local function lookup()
 	end
 	local creatorId = tonumber(outfit.Creator)
 	setMetadata(creatorId and (usernameCache[creatorId] or ("user " .. creatorId)) or tostring(outfit.Creator or "Unknown creator"))
-	if creatorId and not usernameCache[creatorId] then
+	if creatorId and not usernameCache[creatorId] and not fromBridge then
 		task.spawn(function()
-			local nameOk, username = pcall(function() return Players:GetNameFromUserIdAsync(creatorId) end)
-			if nameOk and username then
-				usernameCache[creatorId] = "@" .. username
-				if generation == searchGeneration then setMetadata(usernameCache[creatorId]) end
-			end
+			local name = resolveCreatorName(creatorId)
+			if name and generation == searchGeneration then setMetadata(name) end
 		end)
+	elseif creatorId and fromBridge then
+		local name = resolveCreatorName(creatorId) -- the Mac page shows it, so wait for it here
+		if name and generation == searchGeneration then setMetadata(name) end
 	end
 
-	showAppearance(outfit.Items)
+	local color = showAppearance(outfit.Items)
 	resetPrices(#outfitIds)
 	for index, id in ipairs(outfitIds) do
 		makeItemRow(index, id, knownNames[id], generation)
 	end
+	local seconds = os.clock() - started
+	logInfo(string.format("Loaded %s: %d items, rig %s, in %.1fs", displayCode, #outfitIds, rig, seconds))
 	if #outfitIds == 0 then
 		setStatus("Outfit found, but it has no catalog items (body colors and scales only).", "good")
 	else
 		setStatus("Loaded " .. #outfitIds .. " items. Click an ID to copy it, right-click for its catalog link.", "good")
 	end
+
+	-- Result for the Mac. IDs and times are strings so JSON never rounds or reformats them.
+	local items = outfit.Items
+	local assets, names = {}, {}
+	for _, id in ipairs(outfitIds) do
+		table.insert(assets, tostring(id))
+		if knownNames[id] then names[tostring(id)] = tostring(knownNames[id]) end
+	end
+	local result = {
+		ok = true,
+		code = displayCode,
+		name = heading.Text,
+		rigType = rig,
+		created = outfit.Created ~= nil and tostring(outfit.Created) or nil,
+		assets = assets,
+		knownNames = names,
+		bodyScale = {
+			height = tonumber(items.HeightScale) or 1, width = tonumber(items.WidthScale) or 1,
+			depth = tonumber(items.DepthScale) or 1, head = tonumber(items.HeadScale) or 1,
+			bodyType = tonumber(items.BodyTypeScale) or 0, proportion = tonumber(items.ProportionScale) or 0,
+		},
+		seconds = seconds,
+	}
+	if creatorId then
+		local name = usernameCache[creatorId]
+		result.creator = { id = tostring(creatorId), name = name and string.sub(name, 2) or nil }
+	end
+	if color then
+		local r, g, b = math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255)
+		result.bodyColor = { rgb = string.format("%d,%d,%d", r, g, b), hex = string.format("#%02x%02x%02x", r, g, b) }
+	end
+	return result
+end
+
+-- One lookup at a time. Errors are logged with a traceback instead of disappearing.
+local function lookup(rawCode, fromBridge)
+	if busy then
+		setStatus("A lookup is already running.", nil)
+		return { ok = false, state = "busy", error = "The panel is busy with another lookup." }
+	end
+	busy = true
+	searchButton.Text = "Looking..."
+	local ok, result = xpcall(runLookup, debug.traceback, rawCode, fromBridge)
+	busy = false
+	searchButton.Text = "Look up"
+	if not ok then
+		logError("Lookup crashed: " .. tostring(result))
+		setStatus("Something broke during the lookup. Click Copy logs and send them over.", "error")
+		return { ok = false, state = "crashed", error = "The panel script crashed during the lookup (see the logs)." }
+	end
+	return result
 end
 
 local function copyIds(mode, sourceButton)
@@ -653,17 +845,19 @@ local function copyIds(mode, sourceButton)
 	if ok then flash(sourceButton, "Copied!") end
 end
 
-searchButton.MouseButton1Click:Connect(lookup)
+searchButton.MouseButton1Click:Connect(function() lookup(codeBox.Text) end)
 codeBox.FocusLost:Connect(function(enterPressed)
-	if enterPressed then lookup() end
+	if enterPressed then lookup(codeBox.Text) end
 end)
-copyAllButton.MouseButton1Click:Connect(function() copyIds("all", copyAllButton) end)
-copyLinesButton.MouseButton1Click:Connect(function() copyIds("lines", copyLinesButton) end)
-copyStudioButton.MouseButton1Click:Connect(function() copyIds("studio", copyStudioButton) end)
-copyLinksButton.MouseButton1Click:Connect(function() copyIds("links", copyLinksButton) end)
-refreshButton.MouseButton1Click:Connect(function()
-	codeBox.Text = lastCode
-	lookup()
+copyAllButton.MouseButton1Click:Connect(guarded("Copy all IDs", function() copyIds("all", copyAllButton) end))
+copyLinesButton.MouseButton1Click:Connect(guarded("Copy one per line", function() copyIds("lines", copyLinesButton) end))
+copyStudioButton.MouseButton1Click:Connect(guarded("Copy Studio script", function() copyIds("studio", copyStudioButton) end))
+copyLinksButton.MouseButton1Click:Connect(guarded("Copy links", function() copyIds("links", copyLinksButton) end))
+refreshButton.MouseButton1Click:Connect(function() lookup(lastCode) end)
+copyLogsButton.MouseButton1Click:Connect(function()
+	if copyText(table.concat(logBuffer, "\n"), "Copied " .. #logBuffer .. " log lines") then
+		flash(copyLogsButton, "Copied!")
+	end
 end)
 closeButton.MouseButton1Click:Connect(function() gui:Destroy() end)
 
@@ -777,9 +971,118 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 	if not processed and input.KeyCode == Enum.KeyCode.RightShift then window.Visible = not window.Visible end
 end))
 gui.Destroying:Connect(function()
+	logInfo("Panel closed")
 	searchGeneration += 1 -- stops pending row updates
 	for _, connection in ipairs(connections) do connection:Disconnect() end
 end)
+
+-- Mac bridge ----------------------------------------------------------------
+local function setBridge(text, tone)
+	bridgeLabel.Text = "● " .. text
+	bridgeLabel.TextColor3 = tone == "good" and c.good or tone == "error" and c.bad or c.muted
+end
+
+-- POSTs JSON and returns the decoded answer, or nil and a reason.
+local function postJson(base, path, body)
+	local encodeOk, encoded = pcall(function() return HttpService:JSONEncode(body) end)
+	if not encodeOk then return nil, "couldn't encode JSON: " .. tostring(encoded) end
+	local ok, response = pcall(httpRequest, {
+		Url = base .. path,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = encoded,
+	})
+	if not ok then return nil, "request error: " .. tostring(response) end
+	if type(response) ~= "table" then return nil, "no response (" .. typeof(response) .. ")" end
+	local statusCode = tonumber(response.StatusCode)
+	if statusCode ~= 200 then
+		return nil, "HTTP " .. tostring(response.StatusCode) .. " " .. string.sub(tostring(response.Body), 1, 200)
+	end
+	local decodeOk, data = pcall(function() return HttpService:JSONDecode(response.Body) end)
+	if not decodeOk or type(data) ~= "table" then return nil, "bad JSON from the Mac: " .. string.sub(tostring(response.Body), 1, 200) end
+	return data
+end
+
+local jobRunning = false
+
+local function handleJob(base, job)
+	jobRunning = true
+	local code = tostring(job.code or "")
+	local jobId = tostring(job.id or "")
+	logInfo("Mac asked for " .. code .. " (job " .. jobId .. ")")
+	setBridge("Mac: looking up " .. code, "good")
+	local ok, result = xpcall(lookup, debug.traceback, code, true)
+	if not ok then
+		logError("Bridge job crashed: " .. tostring(result))
+		result = { ok = false, state = "crashed", error = "The panel script crashed (see the logs)." }
+	end
+	result.jobId = jobId
+	for attempt = 1, 3 do
+		local data, err = postJson(base, "/api/bridge/result", result)
+		if data then
+			logInfo("Sent " .. code .. " back to the Mac (" .. (result.ok and "ok" or tostring(result.state)) .. ")")
+			break
+		end
+		logWarn(string.format("Sending job %s to the Mac failed (%d/3): %s", jobId, attempt, tostring(err)))
+		task.wait(1)
+	end
+	jobRunning = false
+	setBridge("Mac: connected", "good")
+end
+
+local function bridgeLoop()
+	if not BRIDGE_ENABLED then return end
+	if not httpRequest then
+		logWarn("This executor has no request function, so the Mac bridge is off")
+		setBridge("Mac: no http", "error")
+		return
+	end
+	local connectedBase
+	local hostIndex = 1
+	local failures = 0
+	while gui.Parent do
+		local base = connectedBase or BRIDGE_HOSTS[hostIndex]
+		local outgoing = logOutbox
+		logOutbox = {}
+		local data, err = postJson(base, "/api/bridge/poll", {
+			version = SCRIPT_VERSION,
+			executor = executorName(),
+			placeId = tostring(game.PlaceId),
+			ready = ready,
+			busy = busy or jobRunning,
+			logs = outgoing,
+		})
+		if data then
+			if connectedBase ~= base then
+				connectedBase = base
+				logInfo("Connected to the Mac at " .. base)
+				setBridge("Mac: connected", "good")
+			end
+			failures = 0
+			if type(data.job) == "table" and not jobRunning then
+				task.spawn(handleJob, base, data.job)
+			end
+		else
+			-- Keep unsent lines (newest 300) for the next try.
+			for _, entry in ipairs(logOutbox) do table.insert(outgoing, entry) end
+			while #outgoing > 300 do table.remove(outgoing, 1) end
+			logOutbox = outgoing
+			failures += 1
+			if connectedBase then
+				logWarn("Lost the Mac at " .. connectedBase .. ": " .. tostring(err))
+				connectedBase = nil
+				setBridge("Mac: reconnecting", nil)
+			else
+				if failures <= #BRIDGE_HOSTS or failures % 60 == 0 then
+					logInfo("Mac not reachable at " .. base .. " (" .. tostring(err) .. ")")
+				end
+				hostIndex = hostIndex % #BRIDGE_HOSTS + 1
+				setBridge("Mac: not found", nil)
+			end
+		end
+		task.wait(connectedBase and BRIDGE_POLL_SECONDS or (failures > 10 and 5 or 2))
+	end
+end
 
 -- Connect to the game's lookup without freezing the panel if this isn't the right game.
 task.spawn(function()
@@ -787,18 +1090,33 @@ task.spawn(function()
 	remote = events and events:WaitForChild("CommunityOutfitsRemote", SETUP_TIMEOUT)
 	local function requireModule(name)
 		local module = ReplicatedStorage:WaitForChild(name, SETUP_TIMEOUT)
-		if not module then return nil end
+		if not module then
+			logWarn("ReplicatedStorage." .. name .. " not found")
+			return nil
+		end
 		local ok, result = pcall(require, module)
+		if not ok then logWarn("require(" .. name .. ") failed: " .. tostring(result)) end
 		return ok and result or nil
 	end
+	if not remote then logWarn("ReplicatedStorage.Events.CommunityOutfitsRemote not found") end
 	serialization = requireModule("OutfitSerializationFunctions")
 	catalog = requireModule("CatalogModule")
 	if not gui.Parent then return end
 	if remote and serialization and catalog then
 		ready = true
+		logInfo("Found the game's outfit lookup")
 		setStatus("Type a code and press Enter or click Look up.")
 	else
 		setupError = "This game's outfit lookup was not found. Run this in the CAC game."
+		logError(setupError)
 		setStatus(setupError, "error")
+	end
+end)
+
+task.spawn(function()
+	local ok, err = xpcall(bridgeLoop, debug.traceback)
+	if not ok then
+		logError("Mac bridge crashed: " .. tostring(err))
+		setBridge("Mac: crashed", "error")
 	end
 end)
