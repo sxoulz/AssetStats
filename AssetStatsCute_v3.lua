@@ -1,4 +1,4 @@
--- AssetStatsCute.lua (v8)
+-- AssetStatsCute.lua (v9)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
@@ -12,6 +12,8 @@
 --   4. the "Copy logs" button in this panel
 -- Auto-execute: safe to put in Delta's Autoexecute folder. It only starts in CAC, stops the 20-minute
 -- idle kick, and tells the Mac when Roblox disconnects so the Mac can rejoin.
+-- When auto-executed (the autoexec file sets getgenv().CAC_AUTOEXEC), it only starts while the
+-- CAC Lookup app on the Mac is open, and closes itself when the app quits. Run by hand, it always starts.
 
 local CAC_PLACE_ID = 7041939546
 
@@ -33,7 +35,7 @@ local VirtualUser = game:GetService("VirtualUser")
 if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v8"
+local SCRIPT_VERSION = "v9"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
@@ -45,6 +47,36 @@ local BRIDGE_JOB = LOG_FOLDER .. "/job.json"
 local BRIDGE_RESULT = LOG_FOLDER .. "/result.json"
 local BRIDGE_HEARTBEAT = LOG_FOLDER .. "/heartbeat.json"
 local BRIDGE_MAC = LOG_FOLDER .. "/mac.txt"
+
+local MAC_GONE_SECONDS = 15 -- auto-started panel closes when the Mac app stops for this long
+
+-- Started by auto-execute? Then only run while the Mac app is open (it bumps mac.txt 4x a second).
+local env = type(getgenv) == "function" and getgenv() or {}
+local autoStarted = env.CAC_AUTOEXEC == true
+env.CAC_AUTOEXEC = nil -- a later manual run counts as manual
+
+local function readMacCounter()
+	local ok, value = pcall(function()
+		return isfile(BRIDGE_MAC) and readfile(BRIDGE_MAC) or nil
+	end)
+	return ok and value or nil
+end
+
+local function macAppIsOpen(waitSeconds)
+	local first = readMacCounter()
+	local deadline = os.clock() + waitSeconds
+	while os.clock() < deadline do
+		task.wait(0.5)
+		local now = readMacCounter()
+		if now and now ~= first then return true end
+	end
+	return false
+end
+
+if autoStarted and not macAppIsOpen(4) then
+	print("[CAC] The CAC Lookup app on the Mac isn't open, so the lookup panel stays off")
+	return
+end
 
 local DEFAULT_CODE = "F81208"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 720, 590
@@ -1064,7 +1096,7 @@ local function bridgeLoop()
 	end
 	local seq = 0
 	local lastMacValue
-	local lastMacChange = 0
+	local lastMacChange = os.clock()
 	local macConnected = false
 	local heartbeatFailed = false
 	setBridge("Mac: waiting", nil)
@@ -1091,6 +1123,11 @@ local function bridgeLoop()
 			lastMacChange = os.clock()
 		end
 		local nowConnected = os.clock() - lastMacChange < 5
+		if autoStarted and os.clock() - lastMacChange > MAC_GONE_SECONDS then
+			logInfo("The Mac app was closed, so the panel is closing too")
+			gui:Destroy()
+			break
+		end
 		if nowConnected ~= macConnected then
 			macConnected = nowConnected
 			if macConnected then logInfo("The Mac is watching the bridge files") else logWarn("The Mac stopped watching the bridge files") end
