@@ -1,9 +1,10 @@
--- AssetStatsCute.lua (v6)
+-- AssetStatsCute.lua (v7)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
 --
 -- Mac bridge: while the `cac` page runs on the Mac, codes typed there are looked up here and sent back.
+-- It works through files in the executor workspace (cac_bridge/), because Roblox blocks HTTP to local addresses.
 -- Logs go to four places, so problems are easy to trace:
 --   1. the executor console / F9 console, prefixed [CAC]
 --   2. cac_bridge/log.txt in the executor workspace (BlueStacks: /sdcard/Delta/Workspace/cac_bridge/log.txt)
@@ -18,16 +19,18 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v6"
+local SCRIPT_VERSION = "v7"
 local BRIDGE_ENABLED = true
--- Tried in order until one answers. 10.0.2.2 is the Mac as seen from BlueStacks; 127.0.0.1 is for a Mac executor.
-local BRIDGE_HOSTS = { "http://10.0.2.2:8737", "http://127.0.0.1:8737" }
-local BRIDGE_POLL_SECONDS = 1
+local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
 local COOLDOWN_WAIT = 3
 local LOG_FOLDER = "cac_bridge"
 local LOG_FILE = LOG_FOLDER .. "/log.txt"
 local LOG_FILE_MAX_BYTES = 300000
+local BRIDGE_JOB = LOG_FOLDER .. "/job.json"
+local BRIDGE_RESULT = LOG_FOLDER .. "/result.json"
+local BRIDGE_HEARTBEAT = LOG_FOLDER .. "/heartbeat.json"
+local BRIDGE_MAC = LOG_FOLDER .. "/mac.txt"
 
 local DEFAULT_CODE = "F81208"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 720, 590
@@ -49,7 +52,6 @@ end
 
 -- Logging ---------------------------------------------------------------
 local logBuffer = {} -- last lines, for "Copy logs"
-local logOutbox = {} -- lines not yet sent to the Mac
 local fileLogging = type(writefile) == "function" and type(appendfile) == "function"
 
 if fileLogging then
@@ -73,8 +75,6 @@ local function writeLog(level, message)
 	local line = timestamp() .. " " .. level .. " " .. message
 	table.insert(logBuffer, line)
 	if #logBuffer > 400 then table.remove(logBuffer, 1) end
-	table.insert(logOutbox, { level = level, msg = message })
-	if #logOutbox > 500 then table.remove(logOutbox, 1) end
 	if level == "INFO" then print("[CAC] " .. message) else warn("[CAC] " .. message) end
 	if fileLogging and not pcall(appendfile, LOG_FILE, line .. "\n") then fileLogging = false end
 end
@@ -98,15 +98,9 @@ local function executorName()
 	return "unknown executor"
 end
 
-local httpRequest = (type(request) == "function" and request)
-	or (type(http_request) == "function" and http_request)
-	or (type(syn) == "table" and syn.request)
-	or (type(http) == "table" and http.request)
-	or nil
-
-logInfo(string.format("AssetStatsCute %s started: %s, place %s (version %s), http %s, clipboard %s, log file %s",
+logInfo(string.format("AssetStatsCute %s started: %s, place %s (version %s), clipboard %s, log file %s",
 	SCRIPT_VERSION, executorName(), tostring(game.PlaceId), tostring(game.PlaceVersion),
-	httpRequest and "yes" or "no", (setclipboard or toclipboard or writeclipboard) and "yes" or "no",
+	(setclipboard or toclipboard or writeclipboard) and "yes" or "no",
 	fileLogging and LOG_FILE or "off"))
 
 local parent = getUiParent()
@@ -977,35 +971,26 @@ gui.Destroying:Connect(function()
 end)
 
 -- Mac bridge ----------------------------------------------------------------
+-- Roblox blocks HTTP to local addresses, so the Mac talks to this panel through files in the
+-- executor workspace (it reads and writes them over BlueStacks' adb):
+--   job.json (Mac -> here), result.json (here -> Mac), heartbeat.json (here -> Mac),
+--   mac.txt (a counter the Mac bumps while it is watching), log.txt (this panel's log).
 local function setBridge(text, tone)
 	bridgeLabel.Text = "● " .. text
 	bridgeLabel.TextColor3 = tone == "good" and c.good or tone == "error" and c.bad or c.muted
 end
 
--- POSTs JSON and returns the decoded answer, or nil and a reason.
-local function postJson(base, path, body)
-	local encodeOk, encoded = pcall(function() return HttpService:JSONEncode(body) end)
-	if not encodeOk then return nil, "couldn't encode JSON: " .. tostring(encoded) end
-	local ok, response = pcall(httpRequest, {
-		Url = base .. path,
-		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
-		Body = encoded,
-	})
-	if not ok then return nil, "request error: " .. tostring(response) end
-	if type(response) ~= "table" then return nil, "no response (" .. typeof(response) .. ")" end
-	local statusCode = tonumber(response.StatusCode)
-	if statusCode ~= 200 then
-		return nil, "HTTP " .. tostring(response.StatusCode) .. " " .. string.sub(tostring(response.Body), 1, 200)
-	end
-	local decodeOk, data = pcall(function() return HttpService:JSONDecode(response.Body) end)
-	if not decodeOk or type(data) ~= "table" then return nil, "bad JSON from the Mac: " .. string.sub(tostring(response.Body), 1, 200) end
-	return data
+local function readFile(path)
+	local ok, exists = pcall(isfile, path)
+	if not ok or not exists then return nil end
+	local readOk, text = pcall(readfile, path)
+	return readOk and text or nil
 end
 
 local jobRunning = false
+local lastJobId
 
-local function handleJob(base, job)
+local function handleJob(job)
 	jobRunning = true
 	local code = tostring(job.code or "")
 	local jobId = tostring(job.id or "")
@@ -1017,70 +1002,72 @@ local function handleJob(base, job)
 		result = { ok = false, state = "crashed", error = "The panel script crashed (see the logs)." }
 	end
 	result.jobId = jobId
-	for attempt = 1, 3 do
-		local data, err = postJson(base, "/api/bridge/result", result)
-		if data then
-			logInfo("Sent " .. code .. " back to the Mac (" .. (result.ok and "ok" or tostring(result.state)) .. ")")
-			break
-		end
-		logWarn(string.format("Sending job %s to the Mac failed (%d/3): %s", jobId, attempt, tostring(err)))
-		task.wait(1)
+	local encodeOk, encoded = pcall(function() return HttpService:JSONEncode(result) end)
+	if not encodeOk then
+		logError("Couldn't encode the result for job " .. jobId .. ": " .. tostring(encoded))
+		encoded = HttpService:JSONEncode({ ok = false, state = "crashed", error = "Couldn't encode the result.", jobId = jobId })
+	end
+	local writeOk, writeError = pcall(writefile, BRIDGE_RESULT, encoded)
+	if writeOk then
+		logInfo("Wrote " .. code .. " for the Mac (" .. (result.ok and "ok" or tostring(result.state)) .. ")")
+	else
+		logError("Writing the result file failed: " .. tostring(writeError))
 	end
 	jobRunning = false
-	setBridge("Mac: connected", "good")
 end
 
 local function bridgeLoop()
 	if not BRIDGE_ENABLED then return end
-	if not httpRequest then
-		logWarn("This executor has no request function, so the Mac bridge is off")
-		setBridge("Mac: no http", "error")
+	if not (type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function") then
+		logWarn("This executor can't read and write files, so the Mac bridge is off")
+		setBridge("Mac: no file access", "error")
 		return
 	end
-	local connectedBase
-	local hostIndex = 1
-	local failures = 0
+	local seq = 0
+	local lastMacValue
+	local lastMacChange = 0
+	local macConnected = false
+	local heartbeatFailed = false
+	setBridge("Mac: waiting", nil)
 	while gui.Parent do
-		local base = connectedBase or BRIDGE_HOSTS[hostIndex]
-		local outgoing = logOutbox
-		logOutbox = {}
-		local data, err = postJson(base, "/api/bridge/poll", {
-			version = SCRIPT_VERSION,
-			executor = executorName(),
-			placeId = tostring(game.PlaceId),
-			ready = ready,
-			busy = busy or jobRunning,
-			logs = outgoing,
-		})
-		if data then
-			if connectedBase ~= base then
-				connectedBase = base
-				logInfo("Connected to the Mac at " .. base)
-				setBridge("Mac: connected", "good")
-			end
-			failures = 0
-			if type(data.job) == "table" and not jobRunning then
-				task.spawn(handleJob, base, data.job)
-			end
-		else
-			-- Keep unsent lines (newest 300) for the next try.
-			for _, entry in ipairs(logOutbox) do table.insert(outgoing, entry) end
-			while #outgoing > 300 do table.remove(outgoing, 1) end
-			logOutbox = outgoing
-			failures += 1
-			if connectedBase then
-				logWarn("Lost the Mac at " .. connectedBase .. ": " .. tostring(err))
-				connectedBase = nil
-				setBridge("Mac: reconnecting", nil)
-			else
-				if failures <= #BRIDGE_HOSTS or failures % 60 == 0 then
-					logInfo("Mac not reachable at " .. base .. " (" .. tostring(err) .. ")")
-				end
-				hostIndex = hostIndex % #BRIDGE_HOSTS + 1
-				setBridge("Mac: not found", nil)
+		seq += 1
+		local hbOk, hbError = pcall(function()
+			writefile(BRIDGE_HEARTBEAT, HttpService:JSONEncode({
+				seq = seq,
+				version = SCRIPT_VERSION,
+				executor = executorName(),
+				placeId = tostring(game.PlaceId),
+				ready = ready,
+				busy = busy or jobRunning,
+			}))
+		end)
+		if not hbOk and not heartbeatFailed then logError("Writing the heartbeat file failed: " .. tostring(hbError)) end
+		heartbeatFailed = not hbOk
+
+		-- The Mac bumps mac.txt every ~0.6s while it watches; a change means it is there.
+		local macValue = readFile(BRIDGE_MAC)
+		if macValue and macValue ~= lastMacValue then
+			lastMacValue = macValue
+			lastMacChange = os.clock()
+		end
+		local nowConnected = os.clock() - lastMacChange < 5
+		if nowConnected ~= macConnected then
+			macConnected = nowConnected
+			if macConnected then logInfo("The Mac is watching the bridge files") else logWarn("The Mac stopped watching the bridge files") end
+		end
+		if not jobRunning then setBridge(macConnected and "Mac: connected" or "Mac: waiting", macConnected and "good" or nil) end
+
+		local jobText = readFile(BRIDGE_JOB)
+		if jobText and not jobRunning and not busy then
+			local decodeOk, job = pcall(function() return HttpService:JSONDecode(jobText) end)
+			if decodeOk and type(job) == "table" and job.id ~= nil and tostring(job.id) ~= lastJobId then
+				lastJobId = tostring(job.id)
+				task.spawn(handleJob, job)
+			elseif not decodeOk then
+				logWarn("Couldn't read the job file: " .. string.sub(jobText, 1, 120))
 			end
 		end
-		task.wait(connectedBase and BRIDGE_POLL_SECONDS or (failures > 10 and 5 or 2))
+		task.wait(BRIDGE_TICK_SECONDS)
 	end
 end
 
