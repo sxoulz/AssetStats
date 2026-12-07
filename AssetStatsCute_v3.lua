@@ -1,4 +1,4 @@
--- AssetStatsCute.lua (v7)
+-- AssetStatsCute.lua (v8)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
@@ -10,6 +10,17 @@
 --   2. cac_bridge/log.txt in the executor workspace (BlueStacks: /sdcard/Delta/Workspace/cac_bridge/log.txt)
 --   3. the Mac (~/tools/cac-lookup/logs/bridge.log, the page's Logs section, `cac logs`)
 --   4. the "Copy logs" button in this panel
+-- Auto-execute: safe to put in Delta's Autoexecute folder. It only starts in CAC, stops the 20-minute
+-- idle kick, and tells the Mac when Roblox disconnects so the Mac can rejoin.
+
+local CAC_PLACE_ID = 7041939546
+
+-- Auto-execute can run before the game has loaded, when PlaceId and LocalPlayer aren't set yet.
+if not game:IsLoaded() then game.Loaded:Wait() end
+if game.PlaceId ~= CAC_PLACE_ID then
+	print("[CAC] Not in Catalog Avatar Creator (place " .. tostring(game.PlaceId) .. "), so the lookup panel didn't start")
+	return
+end
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -17,9 +28,12 @@ local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v7"
+local SCRIPT_VERSION = "v8"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
@@ -970,6 +984,31 @@ gui.Destroying:Connect(function()
 	for _, connection in ipairs(connections) do connection:Disconnect() end
 end)
 
+-- Roblox kicks idle players after 20 minutes. When it reports us idle, send a tiny virtual click.
+track(LocalPlayer.Idled:Connect(function(idleSeconds)
+	local ok, err = pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+	if ok then
+		logInfo(string.format("Kept the session alive (idle %d min)", math.floor((tonumber(idleSeconds) or 0) / 60)))
+	else
+		logWarn("Anti-idle click failed: " .. tostring(err))
+	end
+end))
+
+-- If Roblox disconnects us anyway, stop taking jobs and tell the Mac (heartbeat "kicked") so it can rejoin.
+local kicked = false
+local function checkKicked()
+	local ok, message = pcall(function() return GuiService:GetErrorMessage() end)
+	if kicked or not ok or type(message) ~= "string" or message == "" then return end
+	kicked = true
+	ready = false
+	logWarn("Disconnected by Roblox: " .. message)
+	setStatus("Disconnected: " .. message, "error")
+end
+track(GuiService.ErrorMessageChanged:Connect(checkKicked))
+
 -- Mac bridge ----------------------------------------------------------------
 -- Roblox blocks HTTP to local addresses, so the Mac talks to this panel through files in the
 -- executor workspace (it reads and writes them over BlueStacks' adb):
@@ -1037,8 +1076,9 @@ local function bridgeLoop()
 				version = SCRIPT_VERSION,
 				executor = executorName(),
 				placeId = tostring(game.PlaceId),
-				ready = ready,
+				ready = ready and not kicked,
 				busy = busy or jobRunning,
+				kicked = kicked,
 			}))
 		end)
 		if not hbOk and not heartbeatFailed then logError("Writing the heartbeat file failed: " .. tostring(hbError)) end
