@@ -53,7 +53,7 @@ local window = make("Frame", {
 	Name = "Window",
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(850, 700),
+	Size = UDim2.fromOffset(720, 590),
 	BackgroundColor3 = c.bg,
 	BorderSizePixel = 0,
 }, gui)
@@ -110,6 +110,11 @@ closeButton.Position = UDim2.new(1, 0, 0, 0)
 local minimizeButton = button(header, "—", 32, false)
 minimizeButton.AnchorPoint = Vector2.new(1, 0)
 minimizeButton.Position = UDim2.new(1, -40, 0, 0)
+local resizeGrip = button(window, "◢", 24, false)
+resizeGrip.AnchorPoint = Vector2.new(1, 1)
+resizeGrip.Position = UDim2.new(1, -6, 1, -6)
+resizeGrip.Size = UDim2.fromOffset(22, 22)
+resizeGrip.TextSize = 12
 
 local codeBox = make("TextBox", {
 	ClearTextOnFocus = false,
@@ -231,6 +236,7 @@ local outfitIds = {}
 local lastCode = "F81208"
 local searchGeneration = 0
 local minimized = false
+local expandedSize = Vector2.new(720, 590)
 
 local function setStatus(message, isError)
 	status.Text = message
@@ -280,7 +286,7 @@ local function makeItemRow(index, id, knownName, generation)
 		BorderSizePixel = 0,
 		Position = UDim2.fromOffset(7, 5),
 		Size = UDim2.fromOffset(42, 42),
-		Image = "rbxthumb://type=Asset&id=" .. tostring(id) .. "&w=48&h=48",
+		Image = "rbxthumb://type=Asset&id=" .. tostring(id) .. "&w=150&h=150",
 		ScaleType = Enum.ScaleType.Fit,
 	}, row)
 	round(icon, 7)
@@ -476,9 +482,15 @@ closeButton.MouseButton1Click:Connect(function() gui:Destroy() end)
 minimizeButton.MouseButton1Click:Connect(function()
 	minimized = not minimized
 	for _, child in ipairs(window:GetChildren()) do
-		if child ~= header and child:IsA("GuiObject") then child.Visible = not minimized end
+		if child ~= header and child ~= resizeGrip and child:IsA("GuiObject") then child.Visible = not minimized end
 	end
-	window.Size = minimized and UDim2.fromOffset(850, 64) or UDim2.fromOffset(850, 700)
+	resizeGrip.Visible = not minimized
+	if minimized then
+		expandedSize = window.AbsoluteSize
+		window.Size = UDim2.fromOffset(720, 64)
+	else
+		window.Size = UDim2.fromOffset(expandedSize.X, expandedSize.Y)
+	end
 	minimizeButton.Text = minimized and "+" or "—"
 end)
 
@@ -512,7 +524,42 @@ end)
 local hotkeyConnection = UserInputService.InputBegan:Connect(function(input, processed)
 	if not processed and input.KeyCode == Enum.KeyCode.RightShift then window.Visible = not window.Visible end
 end)
+
+local resizing = false
+local resizeInput
+local resizeStart
+local resizeStartSize
+resizeGrip.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		resizing = true
+		resizeStart = input.Position
+		resizeStartSize = window.AbsoluteSize
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then resizing = false end
+		end)
+	end
+end)
+resizeGrip.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		resizeInput = input
+	end
+end)
+local resizeConnection = UserInputService.InputChanged:Connect(function(input)
+	if not resizing or input ~= resizeInput or minimized then return end
+	local delta = input.Position - resizeStart
+	local camera = workspace.CurrentCamera
+	local viewport = camera and camera.ViewportSize or Vector2.new(1200, 900)
+	local width = math.clamp(resizeStartSize.X + delta.X, 500, math.max(500, math.min(950, viewport.X - 30)))
+	local height = math.clamp(resizeStartSize.Y + delta.Y, 420, math.max(420, math.min(820, viewport.Y - 30)))
+	local widthDelta = width - window.AbsoluteSize.X
+	local heightDelta = height - window.AbsoluteSize.Y
+	window.Size = UDim2.fromOffset(width, height)
+	window.Position = UDim2.new(window.Position.X.Scale, window.Position.X.Offset + widthDelta / 2,
+		window.Position.Y.Scale, window.Position.Y.Offset + heightDelta / 2)
+	expandedSize = Vector2.new(width, height)
+end)
 gui.Destroying:Connect(function()
 	dragConnection:Disconnect()
 	hotkeyConnection:Disconnect()
+	resizeConnection:Disconnect()
 end)
