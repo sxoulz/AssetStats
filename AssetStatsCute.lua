@@ -1,10 +1,11 @@
 -- AssetStatsCute.lua
--- Executor overlay that uses the game's own community outfit lookup flow.
+-- Separate draggable CAC lookup overlay using the game's own outfit lookup workflow.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
 local LocalPlayer = Players.LocalPlayer
 
 local function getUiParent()
@@ -21,243 +22,323 @@ local parent = getUiParent()
 local oldGui = parent:FindFirstChild("AssetStatsCute")
 if oldGui then oldGui:Destroy() end
 
-local colors = {
-	background = Color3.fromRGB(24, 21, 29),
-	panel = Color3.fromRGB(32, 28, 38),
-	row = Color3.fromRGB(40, 35, 47),
-	line = Color3.fromRGB(69, 59, 79),
-	text = Color3.fromRGB(247, 241, 249),
-	muted = Color3.fromRGB(181, 169, 190),
-	pink = Color3.fromRGB(244, 164, 203),
-	purple = Color3.fromRGB(190, 166, 242),
+local c = {
+	bg = Color3.fromRGB(17, 15, 21),
+	card = Color3.fromRGB(25, 22, 30),
+	row = Color3.fromRGB(32, 29, 38),
+	stroke = Color3.fromRGB(59, 52, 67),
+	text = Color3.fromRGB(245, 240, 248),
+	muted = Color3.fromRGB(166, 157, 177),
+	purple = Color3.fromRGB(185, 125, 255),
 }
 
-local function create(className, properties, parentObject)
+local function make(className, props, parentObject)
 	local object = Instance.new(className)
-	for key, value in pairs(properties) do object[key] = value end
+	for key, value in pairs(props) do object[key] = value end
 	object.Parent = parentObject
 	return object
 end
 
-local function corner(object, radius)
-	create("UICorner", { CornerRadius = UDim.new(0, radius) }, object)
+local function round(object, radius)
+	make("UICorner", { CornerRadius = UDim.new(0, radius) }, object)
 end
 
-local gui = create("ScreenGui", {
+local gui = make("ScreenGui", {
 	Name = "AssetStatsCute",
 	ResetOnSpawn = false,
 	DisplayOrder = 999,
 }, parent)
 
-local window = create("Frame", {
+local window = make("Frame", {
 	Name = "Window",
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(790, 540),
-	BackgroundColor3 = colors.background,
+	Size = UDim2.fromOffset(850, 700),
+	BackgroundColor3 = c.bg,
 	BorderSizePixel = 0,
 }, gui)
-corner(window, 16)
-create("UIStroke", { Color = colors.line, Thickness = 1 }, window)
-create("UISizeConstraint", { MinSize = Vector2.new(510, 390), MaxSize = Vector2.new(900, 700) }, window)
+round(window, 16)
+make("UIStroke", { Color = c.stroke, Thickness = 1 }, window)
+make("UISizeConstraint", { MinSize = Vector2.new(500, 420), MaxSize = Vector2.new(950, 820) }, window)
 
-local header = create("Frame", {
-	Name = "DragHeader",
+local header = make("Frame", {
+	Name = "DragHandle",
 	Active = true,
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(22, 14),
-	Size = UDim2.new(1, -44, 0, 52),
+	Position = UDim2.fromOffset(26, 13),
+	Size = UDim2.new(1, -52, 0, 34),
 }, window)
-create("TextLabel", {
+make("TextLabel", {
 	BackgroundTransparency = 1,
-	Size = UDim2.new(1, -100, 0, 26),
+	Size = UDim2.new(1, -90, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "little outfit nook  ♡",
-	TextColor3 = colors.text,
-	TextSize = 19,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, header)
-create("TextLabel", {
-	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(1, 27),
-	Size = UDim2.new(1, -100, 0, 18),
-	Font = Enum.Font.Gotham,
-	Text = "search a community outfit code and copy its item IDs",
-	TextColor3 = colors.muted,
-	TextSize = 11,
+	Text = "CAC Lookup",
+	TextColor3 = c.text,
+	TextSize = 17,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, header)
 
-local function makeButton(parentObject, label, width, accent)
-	local button = create("TextButton", {
+local function button(parentObject, label, width, accent)
+	local b = make("TextButton", {
 		AutoButtonColor = false,
-		Size = UDim2.fromOffset(width, 32),
-		BackgroundColor3 = accent and colors.pink or colors.panel,
+		Size = UDim2.fromOffset(width, 34),
+		BackgroundColor3 = accent and c.purple or c.card,
 		BorderSizePixel = 0,
 		Font = Enum.Font.GothamSemibold,
 		Text = label,
-		TextColor3 = accent and colors.background or colors.text,
+		TextColor3 = accent and Color3.fromRGB(28, 20, 38) or c.text,
 		TextSize = 11,
 	}, parentObject)
-	corner(button, 9)
-	if not accent then create("UIStroke", { Color = colors.line, Thickness = 1 }, button) end
-	button.MouseEnter:Connect(function()
-		TweenService:Create(button, TweenInfo.new(0.12), {
-			BackgroundColor3 = accent and Color3.fromRGB(255, 190, 218) or colors.row,
+	round(b, 9)
+	if not accent then make("UIStroke", { Color = c.stroke, Thickness = 1 }, b) end
+	b.MouseEnter:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.12), {
+			BackgroundColor3 = accent and Color3.fromRGB(202, 158, 255) or c.row,
 		}):Play()
 	end)
-	button.MouseLeave:Connect(function()
-		TweenService:Create(button, TweenInfo.new(0.12), {
-			BackgroundColor3 = accent and colors.pink or colors.panel,
+	b.MouseLeave:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.12), {
+			BackgroundColor3 = accent and c.purple or c.card,
 		}):Play()
 	end)
-	return button
+	return b
 end
 
-local closeButton = makeButton(header, "×", 34, false)
+local closeButton = button(header, "×", 32, false)
 closeButton.AnchorPoint = Vector2.new(1, 0)
 closeButton.Position = UDim2.new(1, 0, 0, 0)
-local minimizeButton = makeButton(header, "—", 34, false)
+local minimizeButton = button(header, "—", 32, false)
 minimizeButton.AnchorPoint = Vector2.new(1, 0)
-minimizeButton.Position = UDim2.new(1, -42, 0, 0)
+minimizeButton.Position = UDim2.new(1, -40, 0, 0)
 
-local codeBox = create("TextBox", {
-	Name = "OutfitCode",
+local codeBox = make("TextBox", {
 	ClearTextOnFocus = false,
-	PlaceholderText = "outfit code, e.g. F81208",
-	PlaceholderColor3 = colors.muted,
+	PlaceholderText = "Enter outfit code",
+	PlaceholderColor3 = c.muted,
 	Text = "F81208",
-	Position = UDim2.fromOffset(22, 76),
-	Size = UDim2.new(1, -132, 0, 36),
-	BackgroundColor3 = colors.panel,
+	Position = UDim2.fromOffset(26, 58),
+	Size = UDim2.new(1, -148, 0, 42),
+	BackgroundColor3 = c.card,
 	BorderSizePixel = 0,
-	Font = Enum.Font.Gotham,
-	TextColor3 = colors.text,
-	TextSize = 13,
+	Font = Enum.Font.Code,
+	TextColor3 = c.text,
+	TextSize = 18,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, window)
-corner(codeBox, 10)
-create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 8) }, codeBox)
-create("UIStroke", { Color = colors.line, Thickness = 1 }, codeBox)
-local searchButton = makeButton(window, "Search", 94, true)
-searchButton.Position = UDim2.new(1, -116, 0, 76)
+round(codeBox, 10)
+make("UIPadding", { PaddingLeft = UDim.new(0, 13), PaddingRight = UDim.new(0, 8) }, codeBox)
+make("UIStroke", { Color = c.stroke, Thickness = 1 }, codeBox)
+local searchButton = button(window, "Look up", 104, true)
+searchButton.Position = UDim2.new(1, -130, 0, 58)
 
-local actions = create("Frame", {
+local status = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(22, 122),
-	Size = UDim2.new(1, -44, 0, 34),
-}, window)
-create("UIListLayout", {
-	FillDirection = Enum.FillDirection.Horizontal,
-	Padding = UDim.new(0, 8),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-}, actions)
-local copyAllButton = makeButton(actions, "Copy all IDs", 104, false)
-local copyLinesButton = makeButton(actions, "One per line", 108, false)
-local copyStudioButton = makeButton(actions, "Studio table", 104, false)
-local refreshButton = makeButton(actions, "Search again", 106, false)
-
-local status = create("TextLabel", {
-	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(23, 164),
-	Size = UDim2.new(1, -46, 0, 34),
+	Position = UDim2.fromOffset(27, 105),
+	Size = UDim2.new(1, -54, 0, 25),
 	Font = Enum.Font.Gotham,
-	Text = "Enter a code and press Search.",
-	TextColor3 = colors.muted,
+	Text = "Type a code and click Look up.",
+	TextColor3 = c.muted,
 	TextSize = 11,
 	TextXAlignment = Enum.TextXAlignment.Left,
-	TextYAlignment = Enum.TextYAlignment.Center,
 }, window)
 
-local list = create("ScrollingFrame", {
-	Name = "Items",
-	Position = UDim2.fromOffset(22, 200),
-	Size = UDim2.new(1, -44, 1, -222),
-	BackgroundColor3 = colors.panel,
+local results = make("ScrollingFrame", {
+	Name = "Results",
+	Position = UDim2.fromOffset(26, 133),
+	Size = UDim2.new(1, -52, 1, -155),
+	BackgroundColor3 = c.card,
 	BorderSizePixel = 0,
-	ScrollBarThickness = 5,
-	ScrollBarImageColor3 = colors.purple,
 	CanvasSize = UDim2.new(),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 5,
+	ScrollBarImageColor3 = c.purple,
 }, window)
-corner(list, 12)
-create("UIPadding", {
-	PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
-	PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
-}, list)
-create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+round(results, 13)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 15), PaddingBottom = UDim.new(0, 14),
+	PaddingLeft = UDim.new(0, 15), PaddingRight = UDim.new(0, 15),
+}, results)
+local resultLayout = make("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, results)
 
-local itemIds = {}
-local itemNames = {}
-local renderedRows = {}
-local lastCode = codeBox.Text
+local function textLabel(parentObject, props)
+	props.BackgroundTransparency = props.BackgroundTransparency or 1
+	props.Font = props.Font or Enum.Font.Gotham
+	props.TextColor3 = props.TextColor3 or c.text
+	return make("TextLabel", props, parentObject)
+end
+
+local heading = textLabel(results, {
+	LayoutOrder = 1,
+	Size = UDim2.new(1, 0, 0, 28),
+	Font = Enum.Font.GothamBold,
+	Text = "Waiting for an outfit",
+	TextSize = 16,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+local metadata = textLabel(results, {
+	LayoutOrder = 2,
+	Size = UDim2.new(1, 0, 0, 18),
+	Text = "Search a code to see its outfit items.",
+	TextColor3 = c.muted,
+	TextSize = 11,
+	TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local actions = make("Frame", {
+	LayoutOrder = 3,
+	BackgroundTransparency = 1,
+	Size = UDim2.new(1, 0, 0, 36),
+}, results)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 7),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, actions)
+local copyAllButton = button(actions, "Copy all IDs", 103, false)
+local copyLinesButton = button(actions, "Copy one per line", 120, false)
+local copyStudioButton = button(actions, "Copy Studio script", 123, false)
+local refreshButton = button(actions, "Refresh", 72, false)
+
+local rowsHolder = make("Frame", {
+	Name = "ItemRows",
+	LayoutOrder = 4,
+	BackgroundTransparency = 1,
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+}, results)
+make("UIListLayout", {
+	Padding = UDim.new(0, 5),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, rowsHolder)
+local footer = textLabel(results, {
+	LayoutOrder = 5,
+	Size = UDim2.new(1, 0, 0, 26),
+	Text = "",
+	TextColor3 = c.muted,
+	TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+})
+
+local remote = ReplicatedStorage:WaitForChild("Events"):WaitForChild("CommunityOutfitsRemote")
+local serialization = require(ReplicatedStorage:WaitForChild("OutfitSerializationFunctions"))
+local catalog = require(ReplicatedStorage:WaitForChild("CatalogModule"))
 local clientId
+local outfitIds = {}
+local lastCode = "F81208"
+local searchGeneration = 0
 local minimized = false
 
-local function copyText(value, successMessage)
-	local copier = setclipboard or toclipboard or writeclipboard
-	if type(copier) == "function" then
-		local ok = pcall(copier, value)
-		status.Text = ok and successMessage or "Clipboard copy failed in this executor."
-	else
-		status.Text = "This executor does not expose a clipboard function."
-	end
+local function setStatus(message, isError)
+	status.Text = message
+	status.TextColor3 = isError and Color3.fromRGB(255, 151, 166) or c.muted
 end
 
 local function clearRows()
-	for _, row in ipairs(renderedRows) do row:Destroy() end
-	table.clear(renderedRows)
+	for _, child in ipairs(rowsHolder:GetChildren()) do
+		if child:IsA("GuiObject") and not child:IsA("UIListLayout") then child:Destroy() end
+	end
 end
 
-local function renderItems()
-	clearRows()
-	for index, id in ipairs(itemIds) do
-		local name = itemNames[id] or "Avatar item"
-		local row = create("Frame", {
-			LayoutOrder = index,
-			Size = UDim2.new(1, -4, 0, 54),
-			BackgroundColor3 = colors.row,
-			BorderSizePixel = 0,
-		}, list)
-		corner(row, 10)
-		table.insert(renderedRows, row)
-		local icon = create("ImageLabel", {
-			BackgroundColor3 = colors.panel,
-			BorderSizePixel = 0,
-			Position = UDim2.fromOffset(7, 6),
-			Size = UDim2.fromOffset(42, 42),
-			Image = "rbxthumb://type=Asset&id=" .. id .. "&w=48&h=48",
-			ScaleType = Enum.ScaleType.Fit,
-		}, row)
-		corner(icon, 8)
-		create("TextLabel", {
-			BackgroundTransparency = 1,
-			Position = UDim2.fromOffset(59, 7),
-			Size = UDim2.new(1, -145, 0, 20),
-			Font = Enum.Font.GothamSemibold,
-			Text = name,
-			TextColor3 = colors.text,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-		}, row)
-		create("TextLabel", {
-			BackgroundTransparency = 1,
-			Position = UDim2.fromOffset(59, 29),
-			Size = UDim2.new(1, -145, 0, 16),
-			Font = Enum.Font.Code,
-			Text = tostring(id),
-			TextColor3 = colors.muted,
-			TextSize = 11,
-			TextXAlignment = Enum.TextXAlignment.Left,
-		}, row)
-		local copyButton = makeButton(row, "Copy ID", 70, false)
-		copyButton.AnchorPoint = Vector2.new(1, 0.5)
-		copyButton.Position = UDim2.new(1, -8, 0.5, 0)
-		copyButton.MouseButton1Click:Connect(function()
-			copyText(tostring(id), "Copied " .. tostring(id))
-		end)
+local function copyText(value, message)
+	local copier = setclipboard or toclipboard or writeclipboard
+	if type(copier) == "function" then
+		local ok = pcall(copier, value)
+		setStatus(ok and message or "Clipboard copy failed in this executor.", not ok)
+	else
+		setStatus("This executor does not expose a clipboard function.", true)
 	end
+end
+
+local function niceType(assetTypeId)
+	local enumItem
+	for _, candidate in ipairs(Enum.AssetType:GetEnumItems()) do
+		if candidate.Value == assetTypeId then
+			enumItem = candidate
+			break
+		end
+	end
+	local name = enumItem and enumItem.Name or "Asset"
+	name = string.gsub(name, "(%l)(%u)", "%1 %2")
+	name = string.gsub(name, "T Shirt", "T-Shirt")
+	return name
+end
+
+local function makeItemRow(index, id, knownName, generation)
+	local row = make("Frame", {
+		LayoutOrder = index,
+		Size = UDim2.new(1, -2, 0, 52),
+		BackgroundColor3 = c.row,
+		BorderSizePixel = 0,
+	}, rowsHolder)
+	round(row, 9)
+	local icon = make("ImageLabel", {
+		BackgroundColor3 = c.bg,
+		BorderSizePixel = 0,
+		Position = UDim2.fromOffset(7, 5),
+		Size = UDim2.fromOffset(42, 42),
+		Image = "rbxthumb://type=Asset&id=" .. tostring(id) .. "&w=48&h=48",
+		ScaleType = Enum.ScaleType.Fit,
+	}, row)
+	round(icon, 7)
+	local typeLabel = textLabel(row, {
+		Position = UDim2.fromOffset(58, 0),
+		Size = UDim2.fromOffset(120, 52),
+		Text = "Loading type",
+		TextColor3 = c.muted,
+		TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	local nameLabel = textLabel(row, {
+		Position = UDim2.fromOffset(180, 0),
+		Size = UDim2.new(1, -340, 1, 0),
+		Text = knownName or "Loading item...",
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	local idButton = button(row, tostring(id), 135, false)
+	idButton.AnchorPoint = Vector2.new(1, 0.5)
+	idButton.Position = UDim2.new(1, -7, 0.5, 0)
+	idButton.Font = Enum.Font.Code
+	idButton.TextSize = 10
+	idButton.MouseButton1Click:Connect(function()
+		copyText(tostring(id), "Copied " .. tostring(id))
+	end)
+
+	-- Fetch display name and category only for the shown outfit items.
+	task.spawn(function()
+		local ok, info = pcall(function()
+			return MarketplaceService:GetProductInfoAsync(id, Enum.InfoType.Asset)
+		end)
+		if generation ~= searchGeneration or not row.Parent then return end
+		if ok and type(info) == "table" then
+			nameLabel.Text = tostring(info.Name or knownName or "Avatar item")
+			typeLabel.Text = niceType(info.AssetTypeId)
+		else
+			nameLabel.Text = knownName or "Avatar item"
+			typeLabel.Text = "Avatar item"
+		end
+	end)
+end
+
+local function readAppearance(items)
+	local colorText = "Body color"
+	local rawColor = items.HeadColor or items.TorsoColor or items.HeadColor3
+	if type(rawColor) == "string" then
+		local r, g, b = string.match(rawColor, "^(%d+),(%d+),(%d+)$")
+		if r and g and b then
+			colorText = string.format("Body color %s,%s,%s (#%02x%02x%02x)", r, g, b, tonumber(r), tonumber(g), tonumber(b))
+		end
+	end
+	local scale = string.format("Scale: height %s, width %s, depth %s, head %s, body type %s, proportion %s",
+		tostring(items.HeightScale or "1"), tostring(items.WidthScale or "1"),
+		tostring(items.DepthScale or "1"), tostring(items.HeadScale or "1"),
+		tostring(items.BodyTypeScale or "0"), tostring(items.ProportionScale or "0"))
+	return colorText .. "     " .. scale
 end
 
 local function parseCode(raw)
@@ -267,128 +348,141 @@ local function parseCode(raw)
 	return tonumber(code, 16)
 end
 
-local function lookupOutfit()
-	local numericCode = parseCode(codeBox.Text)
-	if not numericCode then
-		status.Text = "That does not look like an outfit code. Check it and try again."
+local function lookup()
+	local codeValue = parseCode(codeBox.Text)
+	if not codeValue then
+		setStatus("That code is not valid. Try a code like F81208.", true)
 		return
 	end
 	lastCode = string.gsub(codeBox.Text, "%s", "")
-	searchButton.Text = "Loading..."
-	status.Text = "Getting outfit details..."
+	searchGeneration += 1
+	local generation = searchGeneration
+	searchButton.Text = "Looking up..."
+	setStatus("Searching with the game's outfit lookup...", false)
 	clearRows()
-	itemIds = {}
-	itemNames = {}
+	outfitIds = {}
 
-	local remote = ReplicatedStorage:WaitForChild("Events"):WaitForChild("CommunityOutfitsRemote")
-	local ok, outfitOrError, httpStatus = pcall(function()
+	local ok, outfit, responseStatus = pcall(function()
 		clientId = clientId or remote:InvokeServer({ Action = "GetClientId" })
 		return remote:InvokeServer({
 			Action = "GetFromOutfitCode",
-			OutfitCode = numericCode,
+			OutfitCode = codeValue,
 			ClientId = clientId,
 		})
 	end)
-	searchButton.Text = "Search"
+	searchButton.Text = "Look up"
+	if generation ~= searchGeneration then return end
 	if not ok then
-		status.Text = "Lookup failed. Press Search again in a moment."
+		setStatus("Lookup failed. Try again in a moment.", true)
 		return
 	end
-	if outfitOrError == "OnCooldown" then
-		status.Text = "Please wait a moment before searching again."
+	if outfit == "OnCooldown" then
+		setStatus("The game is cooling down. Wait a moment, then try again.", true)
 		return
 	end
-	if type(outfitOrError) ~= "table" then
-		status.Text = httpStatus == 200 and "No outfit found for that code." or "Search failed. Try again later."
+	if type(outfit) ~= "table" then
+		setStatus(responseStatus == 200 and "No outfit found for that code." or "Search failed. Try again later.", true)
 		return
 	end
-	if outfitOrError.Hidden then
-		status.Text = "This outfit was deleted by its creator."
+	if outfit.Hidden or outfit.Banned then
+		setStatus(outfit.Hidden and "This outfit was deleted by its creator." or "This outfit is unavailable.", true)
 		return
 	end
-	if outfitOrError.Banned then
-		status.Text = "This outfit is unavailable."
+	if type(outfit.Items) ~= "table" then
+		setStatus("The game returned outfit details without item data.", true)
 		return
 	end
 
-	local properties = outfitOrError.Items
-	if type(properties) ~= "table" then
-		status.Text = "The outfit response did not contain item data."
-		return
-	end
-	local serialization = require(ReplicatedStorage:WaitForChild("OutfitSerializationFunctions"))
-	local catalog = require(ReplicatedStorage:WaitForChild("CatalogModule"))
-	local descriptionOk, description = pcall(function()
-		return serialization:CreateHumanDescFromPropertyValues(properties)
+	local descOk, description = pcall(function()
+		return serialization:CreateHumanDescFromPropertyValues(outfit.Items)
 	end)
-	if not descriptionOk or not description then
-		status.Text = "Could not read the outfit item list."
+	if not descOk or not description then
+		setStatus("Could not read the outfit item list.", true)
 		return
 	end
 	local idsOk, ids = pcall(function()
 		return catalog:GetEquippedAssetIds(description)
 	end)
 	if idsOk and type(ids) == "table" then
+		local seen = {}
 		for _, id in ipairs(ids) do
 			local numberId = tonumber(id)
-			if numberId then table.insert(itemIds, numberId) end
+			if numberId and not seen[numberId] then
+				seen[numberId] = true
+				table.insert(outfitIds, numberId)
+			end
 		end
 	end
+	local knownNames = {}
 	pcall(function()
 		local _, details = catalog:GetOutfitItemNames(description)
 		for _, detail in ipairs(details or {}) do
-			if detail.AssetId then itemNames[tonumber(detail.AssetId)] = detail.Name end
+			if detail.AssetId then knownNames[tonumber(detail.AssetId)] = detail.Name end
 		end
 	end)
 	description:Destroy()
-	table.sort(itemIds)
-	renderItems()
-	local title = tostring(outfitOrError.Name or "Community outfit")
-	local rig = tostring(outfitOrError.RigType or "R6")
-	status.Text = string.format("%s  ·  %s  ·  %d items  ·  %s", title, rig, #itemIds, lastCode)
+	table.sort(outfitIds)
+
+	heading.Text = tostring(outfit.Name or "Community outfit")
+	local rig = tostring(outfit.RigType or "R6")
+	local creator = tostring(outfit.Creator or "Unknown creator")
+	if tonumber(outfit.Creator) then
+		local nameOk, username = pcall(function()
+			return Players:GetNameFromUserIdAsync(tonumber(outfit.Creator))
+		end)
+		if nameOk then creator = "@" .. username end
+	end
+	local date = tonumber(outfit.Created) and os.date("%m/%d/%Y", tonumber(outfit.Created)) or ""
+	metadata.Text = string.format("%s  ·  %s  ·  %d items  ·  by %s%s", lastCode, rig, #outfitIds, creator,
+		date ~= "" and ("  ·  " .. date) or "")
+	footer.Text = readAppearance(outfit.Items)
+	for index, id in ipairs(outfitIds) do
+		makeItemRow(index, id, knownNames[id], generation)
+	end
+	setStatus("Outfit loaded in your custom panel.", false)
 end
 
-local function copyIds(format)
-	local ids = {}
-	for _, id in ipairs(itemIds) do table.insert(ids, tostring(id)) end
-	if #ids == 0 then
-		status.Text = "Search an outfit first to get its item IDs."
+local function copyIds(mode)
+	if #outfitIds == 0 then
+		setStatus("Look up an outfit first.", true)
 		return
 	end
-	if format == "studio" then
-		local entries = {}
-		for _, id in ipairs(ids) do table.insert(entries, "\t" .. id .. ",") end
-		copyText("local assetIds = {\n" .. table.concat(entries, "\n") .. "\n}", "Copied Studio ID table")
-	elseif format == "lines" then
+	local ids = {}
+	for _, id in ipairs(outfitIds) do table.insert(ids, tostring(id)) end
+	if mode == "studio" then
+		local lines = {}
+		for _, id in ipairs(ids) do table.insert(lines, "\t" .. id .. ",") end
+		copyText("local assetIds = {\n" .. table.concat(lines, "\n") .. "\n}", "Copied Studio script")
+	elseif mode == "lines" then
 		copyText(table.concat(ids, "\n"), "Copied one ID per line")
 	else
-		copyText(table.concat(ids, ", "), "Copied " .. #ids .. " IDs")
+		copyText(table.concat(ids, ", "), "Copied all " .. #ids .. " IDs")
 	end
 end
 
-searchButton.MouseButton1Click:Connect(lookupOutfit)
+searchButton.MouseButton1Click:Connect(lookup)
 codeBox.FocusLost:Connect(function(enterPressed)
-	if enterPressed then lookupOutfit() end
+	if enterPressed then lookup() end
 end)
 copyAllButton.MouseButton1Click:Connect(function() copyIds("all") end)
 copyLinesButton.MouseButton1Click:Connect(function() copyIds("lines") end)
 copyStudioButton.MouseButton1Click:Connect(function() copyIds("studio") end)
 refreshButton.MouseButton1Click:Connect(function()
 	codeBox.Text = lastCode
-	lookupOutfit()
+	lookup()
 end)
-
 closeButton.MouseButton1Click:Connect(function() gui:Destroy() end)
+
 minimizeButton.MouseButton1Click:Connect(function()
 	minimized = not minimized
 	for _, child in ipairs(window:GetChildren()) do
 		if child ~= header and child:IsA("GuiObject") then child.Visible = not minimized end
 	end
-	window.Size = minimized and UDim2.fromOffset(790, 68) or UDim2.fromOffset(790, 540)
+	window.Size = minimized and UDim2.fromOffset(850, 64) or UDim2.fromOffset(850, 700)
 	minimizeButton.Text = minimized and "+" or "—"
 end)
 
--- Drag from the header with mouse or touch.
+-- Drag by holding the title bar; Right Shift hides or shows the panel.
 local dragging = false
 local dragInput
 local dragStart
@@ -416,12 +510,9 @@ local dragConnection = UserInputService.InputChanged:Connect(function(input)
 	end
 end)
 local hotkeyConnection = UserInputService.InputBegan:Connect(function(input, processed)
-	if not processed and input.KeyCode == Enum.KeyCode.RightShift then
-		window.Visible = not window.Visible
-	end
+	if not processed and input.KeyCode == Enum.KeyCode.RightShift then window.Visible = not window.Visible end
 end)
-local function cleanup()
+gui.Destroying:Connect(function()
 	dragConnection:Disconnect()
 	hotkeyConnection:Disconnect()
-end
-gui.Destroying:Connect(cleanup)
+end)
