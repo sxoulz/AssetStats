@@ -1,10 +1,12 @@
--- AssetStatsCute.lua (v10)
+-- AssetStatsCute.lua (v11)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
 --
 -- Mac bridge: while the `cac` page runs on the Mac, codes typed there are looked up here and sent back.
 -- It works through files in the executor workspace (cac_bridge/), because Roblox blocks HTTP to local addresses.
+-- Relay (v11): if cac_bridge/relay.json exists ({"url": "wss://.../ws", "token": "..."}), the panel also keeps a
+-- WebSocket to the CAC relay and answers its jobs. The token lives only in that file, never in this script.
 -- Logs go to four places, so problems are easy to trace:
 --   1. the executor console / F9 console, prefixed [CAC]
 --   2. cac_bridge/log.txt in the executor workspace (BlueStacks: /sdcard/Delta/Workspace/cac_bridge/log.txt)
@@ -35,7 +37,7 @@ local VirtualUser = game:GetService("VirtualUser")
 if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v10"
+local SCRIPT_VERSION = "v11"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
@@ -50,6 +52,11 @@ local BRIDGE_HEARTBEAT = LOG_FOLDER .. "/heartbeat.json"
 local BRIDGE_MAC = LOG_FOLDER .. "/mac.txt"
 
 local MAC_GONE_SECONDS = 15 -- auto-started panel closes when the Mac app stops for this long
+local RELAY_CONFIG = LOG_FOLDER .. "/relay.json"
+local RELAY_PING_SECONDS = 25
+local RELAY_SILENT_SECONDS = 70 -- no pong for this long means the connection is dead
+local RELAY_BACKOFF = { 1, 2, 5, 10, 30 }
+local JOB_BUSY_WAIT = 20 -- a relay or Mac job waits this long for a lookup typed in the panel
 
 -- Started by auto-execute? Then only run while the Mac app is open (it bumps mac.txt 4x a second).
 local env = type(getgenv) == "function" and getgenv() or {}
@@ -225,7 +232,7 @@ local bridgeLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
 	AnchorPoint = Vector2.new(1, 0),
 	Position = UDim2.new(1, -84, 0, 0),
-	Size = UDim2.new(0, 140, 1, 0),
+	Size = UDim2.new(0, 230, 1, 0),
 	Font = Enum.Font.GothamMedium,
 	Text = BRIDGE_ENABLED and "● Mac: looking" or "● Mac: off",
 	TextColor3 = Color3.fromRGB(166, 157, 177),
@@ -1067,9 +1074,22 @@ track(GuiService.ErrorMessageChanged:Connect(checkKicked))
 -- executor workspace (it reads and writes them over BlueStacks' adb):
 --   job.json (Mac -> here), result.json (here -> Mac), heartbeat.json (here -> Mac),
 --   mac.txt (a counter the Mac bumps while it is watching), log.txt (this panel's log).
-local function setBridge(text, tone)
-	bridgeLabel.Text = "● " .. text
+local macText, macTone, relayText, relayTone = "Mac: waiting", nil, nil, nil
+local function renderBridge()
+	bridgeLabel.Text = "● " .. macText .. (relayText and ("  ·  Relay: " .. relayText) or "")
+	local tone = (macTone == "good" or relayTone == "good") and "good"
+		or (macTone == "error" or relayTone == "error") and "error" or nil
 	bridgeLabel.TextColor3 = tone == "good" and c.good or tone == "error" and c.bad or c.muted
+end
+
+local function setBridge(text, tone)
+	macText, macTone = text, tone
+	renderBridge()
+end
+
+local function setRelay(text, tone)
+	relayText, relayTone = text, tone
+	renderBridge()
 end
 
 local function readFile(path)
@@ -1082,17 +1102,30 @@ end
 local jobRunning = false
 local lastJobId
 
-local function handleJob(job)
+-- One lookup asked for by the Mac or the relay. Waits for a lookup typed in the panel to finish first.
+local function runJob(code, who)
+	local waitStarted = os.clock()
+	while (busy or jobRunning) and os.clock() - waitStarted < JOB_BUSY_WAIT do task.wait(0.1) end
+	if busy or jobRunning then
+		return { ok = false, state = "busy", error = "The panel is busy with another lookup." }
+	end
 	jobRunning = true
+	local ok, result = xpcall(lookup, debug.traceback, code, true)
+	jobRunning = false
+	if not ok then
+		logError(who .. " job crashed: " .. tostring(result))
+		result = { ok = false, state = "crashed", error = "The panel script crashed (see the logs)." }
+	end
+	return result
+end
+
+local function handleJob(job)
 	local code = tostring(job.code or "")
 	local jobId = tostring(job.id or "")
 	logInfo("Mac asked for " .. code .. " (job " .. jobId .. ")")
 	setBridge("Mac: looking up " .. code, "good")
-	local ok, result = xpcall(lookup, debug.traceback, code, true)
-	if not ok then
-		logError("Bridge job crashed: " .. tostring(result))
-		result = { ok = false, state = "crashed", error = "The panel script crashed (see the logs)." }
-	end
+	local result = runJob(code, "Mac")
+	jobRunning = true -- until the result file is written
 	result.jobId = jobId
 	local encodeOk, encoded = pcall(function() return HttpService:JSONEncode(result) end)
 	if not encodeOk then
@@ -1169,6 +1202,100 @@ local function bridgeLoop()
 	end
 end
 
+-- Relay ---------------------------------------------------------------------
+-- A WebSocket to the CAC relay (public; Roblox blocks private addresses). The relay sends
+-- {type="job", id, code}; we answer {type="result", id, result}. The WebSocket callbacks only
+-- record what arrived: all panel updates and lookups happen on this loop's own thread.
+local function readRelayConfig()
+	local text = readFile(RELAY_CONFIG)
+	if not text then return nil end
+	local ok, config = pcall(function() return HttpService:JSONDecode(text) end)
+	if ok and type(config) == "table" and type(config.url) == "string" and type(config.token) == "string" then
+		return config
+	end
+	logWarn(RELAY_CONFIG .. " needs a url and a token, so the relay is off")
+	return nil
+end
+
+local function relayLoop()
+	local config = readRelayConfig()
+	if not config then return end
+	local socketApi = WebSocket or (syn and syn.websocket)
+	local connect = socketApi and (socketApi.connect or socketApi.Connect)
+	if not connect then
+		logWarn("This executor has no WebSocket, so the relay is off")
+		setRelay("no WebSocket", "error")
+		return
+	end
+	local failures = 0
+	while gui.Parent do
+		setRelay("connecting", nil)
+		local ok, ws = pcall(connect, config.url)
+		local welcomed = false
+		if ok and ws then
+			local state = { open = true, welcomed = false, bye = nil, lastPong = os.clock(), jobs = {} }
+			ws.OnMessage:Connect(function(raw)
+				local decodeOk, msg = pcall(function() return HttpService:JSONDecode(raw) end)
+				if not decodeOk or type(msg) ~= "table" then return end
+				if msg.type == "pong" then
+					state.lastPong = os.clock()
+				elseif msg.type == "welcome" then
+					state.welcomed = true
+				elseif msg.type == "job" and msg.id ~= nil and msg.code ~= nil then
+					table.insert(state.jobs, { id = tostring(msg.id), code = tostring(msg.code) })
+				elseif msg.type == "bye" then
+					state.bye = tostring(msg.error or "no reason")
+					state.open = false
+				end
+			end)
+			ws.OnClose:Connect(function() state.open = false end)
+			local function send(message)
+				local sendOk, sendError = pcall(function() ws:Send(HttpService:JSONEncode(message)) end)
+				if not sendOk then logWarn("Relay send failed: " .. tostring(sendError)) end
+				return sendOk
+			end
+			send({ type = "hello", role = "panel", token = config.token, executor = executorName(), version = SCRIPT_VERSION })
+			local lastPing = os.clock()
+			while state.open and gui.Parent do
+				if state.welcomed and not welcomed then
+					welcomed = true
+					failures = 0
+					logInfo("Connected to the relay")
+					setRelay("connected", "good")
+				end
+				local job = table.remove(state.jobs, 1)
+				if job then
+					logInfo("Relay asked for " .. job.code)
+					setRelay("looking up " .. job.code, "good")
+					local result = runJob(job.code, "Relay")
+					send({ type = "result", id = job.id, result = result })
+					logInfo("Sent " .. job.code .. " to the relay (" .. (result.ok and "ok" or tostring(result.state)) .. ")")
+					setRelay("connected", "good")
+				end
+				if os.clock() - lastPing > RELAY_PING_SECONDS then
+					lastPing = os.clock()
+					send({ type = "ping" })
+				end
+				if os.clock() - state.lastPong > RELAY_SILENT_SECONDS then
+					logWarn("The relay stopped answering pings")
+					break
+				end
+				task.wait(0.05)
+			end
+			pcall(function() ws:Close() end)
+			if state.bye then logWarn("The relay sent us away: " .. state.bye) end
+			if welcomed then logWarn("Lost the relay connection") end
+		else
+			logWarn("Couldn't connect to the relay: " .. tostring(ws))
+		end
+		if not gui.Parent then break end
+		if not welcomed then failures += 1 end
+		local delay = RELAY_BACKOFF[math.min(math.max(failures, 1), #RELAY_BACKOFF)]
+		setRelay("retry in " .. delay .. "s", "error")
+		task.wait(delay)
+	end
+end
+
 -- Connect to the game's lookup without freezing the panel if this isn't the right game.
 task.spawn(function()
 	local events = ReplicatedStorage:WaitForChild("Events", SETUP_TIMEOUT)
@@ -1203,5 +1330,13 @@ task.spawn(function()
 	if not ok then
 		logError("Mac bridge crashed: " .. tostring(err))
 		setBridge("Mac: crashed", "error")
+	end
+end)
+
+task.spawn(function()
+	local ok, err = xpcall(relayLoop, debug.traceback)
+	if not ok then
+		logError("Relay loop crashed: " .. tostring(err))
+		setRelay("crashed", "error")
 	end
 end)
