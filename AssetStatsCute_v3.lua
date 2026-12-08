@@ -1,4 +1,4 @@
--- AssetStatsCute.lua (v11)
+-- AssetStatsCute.lua (v12)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
@@ -29,6 +29,7 @@ end
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
@@ -37,11 +38,12 @@ local VirtualUser = game:GetService("VirtualUser")
 if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v11"
+local SCRIPT_VERSION = "v12"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
 local COOLDOWN_WAIT = 3
+local LIGHT_MODE_FPS = 15 -- frame cap while the Mac app runs the panel and nobody watches the game
 local OUTFIT_READ_TIMEOUT = 15 -- seconds to wait for CAC's own modules to read an outfit
 local LOG_FOLDER = "cac_bridge"
 local LOG_FILE = LOG_FOLDER .. "/log.txt"
@@ -1038,8 +1040,22 @@ end))
 track(UserInputService.InputBegan:Connect(function(input, processed)
 	if not processed and input.KeyCode == Enum.KeyCode.RightShift then window.Visible = not window.Visible end
 end))
+-- Light mode: when the Mac app started this panel, nobody watches the game, so the 3D world isn't
+-- drawn and the frame rate is capped. BlueStacks then uses far less CPU and GPU. The panel still shows.
+local lightMode = false
+local function setLightMode(on)
+	if lightMode == on then return end
+	lightMode = on
+	local ok, err = pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+	if not ok then logWarn("Couldn't switch 3D rendering: " .. tostring(err)) end
+	if type(setfpscap) == "function" then pcall(setfpscap, on and LIGHT_MODE_FPS or 60) end
+	logInfo(on and ("Light mode on: no 3D, " .. LIGHT_MODE_FPS .. " FPS") or "Light mode off")
+end
+if autoStarted then setLightMode(true) end
+
 gui.Destroying:Connect(function()
 	logInfo("Panel closed")
+	setLightMode(false)
 	searchGeneration += 1 -- stops pending row updates
 	for _, connection in ipairs(connections) do connection:Disconnect() end
 end)
