@@ -1,4 +1,4 @@
--- AssetStatsCute.lua (v9)
+-- AssetStatsCute.lua (v10)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
@@ -35,11 +35,12 @@ local VirtualUser = game:GetService("VirtualUser")
 if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v9"
+local SCRIPT_VERSION = "v10"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
 local COOLDOWN_WAIT = 3
+local OUTFIT_READ_TIMEOUT = 15 -- seconds to wait for CAC's own modules to read an outfit
 local LOG_FOLDER = "cac_bridge"
 local LOG_FILE = LOG_FOLDER .. "/log.txt"
 local LOG_FILE_MAX_BYTES = 300000
@@ -674,6 +675,34 @@ local function resolveCreatorName(creatorId)
 end
 
 -- Looks up one code, shows it in the panel and returns a result table (also sent to the Mac bridge).
+-- Reads an outfit's item ids and names with CAC's own modules. Runs in a helper thread (see runLookup),
+-- so it must not touch the panel: warnings are returned, not logged.
+local function readOutfitItems(items)
+	local description = serialization:CreateHumanDescFromPropertyValues(items)
+	if not description then error("CreateHumanDescFromPropertyValues returned nothing") end
+	local warnings, ids, names, seen = {}, {}, {}, {}
+	local idsOk, equipped = pcall(function() return catalog:GetEquippedAssetIds(description) end)
+	if not idsOk then table.insert(warnings, "GetEquippedAssetIds failed: " .. tostring(equipped)) end
+	if idsOk and type(equipped) == "table" then
+		for _, id in ipairs(equipped) do
+			local numberId = tonumber(id)
+			if numberId and not seen[numberId] then
+				seen[numberId] = true
+				table.insert(ids, numberId)
+			end
+		end
+	end
+	local namesOk, namesError = pcall(function()
+		local _, details = catalog:GetOutfitItemNames(description)
+		for _, detail in ipairs(details or {}) do
+			if detail.AssetId then names[tonumber(detail.AssetId)] = detail.Name end
+		end
+	end)
+	if not namesOk then table.insert(warnings, "GetOutfitItemNames failed: " .. tostring(namesError)) end
+	pcall(function() description:Destroy() end)
+	return { ids = ids, names = names, warnings = warnings }
+end
+
 local function runLookup(rawCode, fromBridge)
 	if not ready then
 		local message = setupError or "Still connecting to the game's outfit lookup..."
@@ -745,34 +774,26 @@ local function runLookup(rawCode, fromBridge)
 		return fail("no_items", "The game returned outfit details without item data.", "keys: " .. table.concat(keys, ","))
 	end
 
-	local descOk, description = pcall(function()
-		return serialization:CreateHumanDescFromPropertyValues(outfit.Items)
+	-- CAC's own modules can hand this thread back without the executor's permissions: when the same
+	-- code is looked up again within a second or two, the next panel write failed with "lacking
+	-- capability Plugin" (v9). So they run in a helper thread that never touches the panel, and this
+	-- thread only waits for its answer.
+	local reading
+	task.spawn(function()
+		reading = { pcall(readOutfitItems, outfit.Items) }
 	end)
-	if not descOk or not description then
-		return fail("parse_failed", "Could not read the outfit item list.", description)
+	local readStarted = os.clock()
+	while not reading and os.clock() - readStarted < OUTFIT_READ_TIMEOUT do task.wait() end
+	if not reading then
+		return fail("parse_failed", "The game took too long to read the outfit item list.", "timeout")
 	end
-
-	local idsOk, ids = pcall(function() return catalog:GetEquippedAssetIds(description) end)
-	if not idsOk then logWarn("GetEquippedAssetIds failed: " .. tostring(ids)) end
-	local seen = {}
-	if idsOk and type(ids) == "table" then
-		for _, id in ipairs(ids) do
-			local numberId = tonumber(id)
-			if numberId and not seen[numberId] then
-				seen[numberId] = true
-				table.insert(outfitIds, numberId)
-			end
-		end
+	if not reading[1] then
+		return fail("parse_failed", "Could not read the outfit item list.", reading[2])
 	end
-	local knownNames = {}
-	local namesOk, namesError = pcall(function()
-		local _, details = catalog:GetOutfitItemNames(description)
-		for _, detail in ipairs(details or {}) do
-			if detail.AssetId then knownNames[tonumber(detail.AssetId)] = detail.Name end
-		end
-	end)
-	if not namesOk then logWarn("GetOutfitItemNames failed: " .. tostring(namesError)) end
-	description:Destroy()
+	local read = reading[2]
+	for _, warning in ipairs(read.warnings) do logWarn(warning) end
+	for _, numberId in ipairs(read.ids) do table.insert(outfitIds, numberId) end
+	local knownNames = read.names
 	if generation ~= searchGeneration then return { ok = false, state = "cancelled", error = "The panel was closed." } end
 	table.sort(outfitIds)
 
