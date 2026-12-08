@@ -1,4 +1,4 @@
--- AssetStatsCute.lua (v12)
+-- AssetStatsCute.lua (v13)
 -- Draggable CAC lookup overlay that uses the game's own outfit lookup remote.
 -- Drag the title bar to move, the corner grip to resize. Right Shift hides/shows the panel.
 -- Click an item ID to copy it, right-click it to copy its catalog link.
@@ -38,7 +38,7 @@ local VirtualUser = game:GetService("VirtualUser")
 if not Players.LocalPlayer then Players:GetPropertyChangedSignal("LocalPlayer"):Wait() end
 local LocalPlayer = Players.LocalPlayer
 
-local SCRIPT_VERSION = "v12"
+local SCRIPT_VERSION = "v13"
 local BRIDGE_ENABLED = true
 local BRIDGE_TICK_SECONDS = 0.5
 local COOLDOWN_RETRIES = 3
@@ -1043,13 +1043,25 @@ end))
 -- Light mode: when the Mac app started this panel, nobody watches the game, so the 3D world isn't
 -- drawn and the frame rate is capped. BlueStacks then uses far less CPU and GPU. The panel still shows.
 local lightMode = false
+local savedQuality
 local function setLightMode(on)
 	if lightMode == on then return end
 	lightMode = on
 	local ok, err = pcall(function() RunService:Set3dRenderingEnabled(not on) end)
 	if not ok then logWarn("Couldn't switch 3D rendering: " .. tostring(err)) end
-	if type(setfpscap) == "function" then pcall(setfpscap, on and LIGHT_MODE_FPS or 60) end
-	logInfo(on and ("Light mode on: no 3D, " .. LIGHT_MODE_FPS .. " FPS") or "Light mode off")
+	local capped = type(setfpscap) == "function" and pcall(setfpscap, on and LIGHT_MODE_FPS or 60)
+	-- Lowest graphics quality too (the user's own setting comes back when the panel closes).
+	local qualityOk = pcall(function()
+		local gameSettings = UserSettings():GetService("UserGameSettings")
+		if on then
+			savedQuality = gameSettings.SavedQualityLevel
+			gameSettings.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+		elseif savedQuality then
+			gameSettings.SavedQualityLevel = savedQuality
+		end
+	end)
+	logInfo(on and string.format("Light mode on: no 3D, FPS cap %s, graphics 1 %s", capped and LIGHT_MODE_FPS or "not available",
+		qualityOk and "set" or "not set") or "Light mode off")
 end
 if autoStarted then setLightMode(true) end
 
